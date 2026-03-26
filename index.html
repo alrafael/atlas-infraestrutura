@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Atlas da Infraestrutura ES</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:Inter,system-ui,sans-serif;background:#fff;}
+  input[type=date]::-webkit-calendar-picker-indicator{opacity:.5;cursor:pointer;}
+  ::-webkit-scrollbar{width:6px;height:6px;}
+  ::-webkit-scrollbar-track{background:#f1f1f1;}
+  ::-webkit-scrollbar-thumb{background:#ccc;border-radius:3px;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const{useState,useEffect}=React;
+const uid=()=>Math.random().toString(36).slice(2,9);
+const C={blue:"#1A27A9",green:"#2DB04C",amber:"#F59E0B",orange:"#F97316",red:"#EF4444",gray:"#6B7280",light:"#F9FAFB",border:"#E5E7EB",text:"#111827"};
+const STATUS={
+  pendente:{label:"Pendente",dot:"#9CA3AF",bg:"#F3F4F6",line:false},
+  em_andamento:{label:"Em andamento",dot:"#F59E0B",bg:"#FEF3C7",line:false},
+  concluida:{label:"Concluída",dot:"#2DB04C",bg:"#DCFCE7",line:true},
+};
+const NEXT={pendente:"em_andamento",em_andamento:"concluida",concluida:"pendente"};
+const fmtDate=s=>{if(!s)return"";const[y,mo,d]=s.split("-");return`${d}/${mo}/${y}`;};
+
+const JSONBIN_KEY="$2a$10$lcaNcm1.mz3g8/w8bfvAi.g2xyZVQZG2FNNUCCZwtQxQ7lJxibYqm";
+const JSONBIN_BIN_ID="69c48bd2c3097a1dd55e8721";
+
+async function loadFromBin(){
+  const r=await fetch(`https://api.jsonbin.io/v3/b/${JSONBIN_BIN_ID}/latest`,{headers:{"X-Master-Key":JSONBIN_KEY}});
+  if(!r.ok)return null;
+  const j=await r.json();return j.record||null;
+}
+async function saveToBin(data){
+  const r=await fetch(`https://api.jsonbin.io/v3/b/${JSONBIN_BIN_ID}`,{method:"PUT",headers:{"Content-Type":"application/json","X-Master-Key":JSONBIN_KEY},body:JSON.stringify(data)});
+  if(!r.ok)throw new Error("Falha ao salvar ("+r.status+")");
+  return true;
+}
+
+function subRisk(s,pd){
+  if(s.status==="concluida")return{level:"done",color:C.green,label:"Concluída",icon:"✓"};
+  if(!s.dataFim)return{level:"none",color:C.gray,label:"Sem prazo",icon:"–"};
+  const today=new Date();today.setHours(0,0,0,0);
+  const fim=new Date(s.dataFim+"T00:00:00");
+  const proj=pd?new Date(pd+"T00:00:00"):null;
+  if(proj&&fim>proj)return{level:"overdue",color:C.red,label:"Fora do prazo",icon:"🔴"};
+  const d=Math.ceil((fim-today)/86400000);
+  if(d<0)return{level:"overdue",color:C.red,label:`${Math.abs(d)}d atrasada`,icon:"🔴"};
+  if(d<=7)return{level:"high",color:C.orange,label:`${d}d restantes`,icon:"🟠"};
+  if(d<=21)return{level:"medium",color:C.amber,label:`${d}d restantes`,icon:"🟡"};
+  return{level:"low",color:C.green,label:`${d}d restantes`,icon:"🟢"};
+}
+function etapaRisk(e,pd){
+  const rs=e.microetapas.flatMap(u=>(u.subtarefas||[]).map(s=>subRisk(s,pd).level));
+  if(rs.includes("overdue")||rs.includes("high"))return{color:C.red,label:"Risco alto",icon:"🔴",level:"high"};
+  if(rs.includes("medium"))return{color:C.amber,label:"Risco médio",icon:"🟡",level:"medium"};
+  if(rs.some(r=>r==="low"||r==="done"))return{color:C.green,label:"Risco baixo",icon:"🟢",level:"low"};
+  return{color:C.gray,label:"Sem prazo",icon:"–",level:"none"};
+}
+function macroRisk(m,pd){
+  const ls=m.etapas.map(e=>etapaRisk(e,pd).level);
+  if(ls.includes("high"))return{color:C.red,label:"Risco alto"};
+  if(ls.includes("medium"))return{color:C.amber,label:"Risco médio"};
+  if(ls.includes("low"))return{color:C.green,label:"Risco baixo"};
+  return{color:C.gray,label:"Sem dados"};
+}
+const microPct=u=>!u.subtarefas?.length?(u.status==="concluida"?100:0):Math.round(u.subtarefas.filter(s=>s.status==="concluida").length/u.subtarefas.length*100);
+const etapaPct=e=>!e.microetapas.length?0:Math.round(e.microetapas.reduce((a,u)=>a+microPct(u)/100,0)/e.microetapas.length*100);
+const macroPct=m=>{const all=m.etapas.flatMap(e=>e.microetapas);return !all.length?0:Math.round(all.reduce((a,u)=>a+microPct(u)/100,0)/all.length*100);};
+
+const Sk=(id,nome,status,expanded,subtarefas)=>({id,nome,status,expanded,subtarefas});
+const Sb=(id,nome,status,dataFim,responsavel="")=>({id,nome,responsavel,status,dataInicio:"",dataFim:dataFim||""});
+
+const SEED=[
+  {id:"m0",nome:"0. Atividades de Gestão",etapas:[
+    {id:"e0a",nome:"Gestão Geral",expanded:true,microetapas:[
+      Sk("u0a1","Alinhamento Dash Movimentação GIDAP","pendente",false,[]),
+      Sk("u0a2","OS do ArcGIS","pendente",false,[]),
+      Sk("u0a3","Atlas: Briefing","pendente",false,[]),
+      Sk("u0a4","Atlas: Material executivo","pendente",false,[]),
+      Sk("u0a5","Caderno: Diagramação","pendente",false,[]),
+      Sk("u0a6","Caderno: Gráfica","pendente",false,[]),
+      Sk("u0a7","Caderno: Briefing","pendente",false,[]),
+      Sk("u0a8","Caderno: Material executivo","pendente",false,[]),
+      Sk("u0a9","Caderno: Insumo texto Baraona (nacional)","pendente",false,[]),
+      Sk("u0a10","Carta Abertura Baraona","pendente",false,[]),
+      Sk("u0a11","Contrato Rômulo","pendente",false,[]),
+    ]},
+    {id:"e0b",nome:"Planejamento Lançamento",expanded:false,microetapas:[
+      Sk("u0b1","Planejamento Lançamento","pendente",true,[
+        Sb("s0b1","Interno","pendente",""),
+        Sb("s0b2","Anne","pendente",""),
+        Sb("s0b3","Bia","pendente",""),
+      ]),
+    ]},
+  ]},
+  {id:"m1",nome:"1. Tela Home",etapas:[
+    {id:"e1a",nome:"Layout / Estrutura",expanded:true,microetapas:[
+      Sk("u1a1","Proposta da narrativa","concluida",false,[]),
+      Sk("u1a2","Definição da narrativa (time comunicação)","concluida",false,[]),
+      Sk("u1a3","Proposta layout da Home","pendente",false,[]),
+      Sk("u1a4","Incorporação do layout ao ArcGIS","pendente",false,[]),
+      Sk("u1a5","Sugestões de ajustes do layout da Home","pendente",false,[]),
+      Sk("u1a6","Proposta final do layout da Home","pendente",false,[]),
+      Sk("u1a7","Incorporação do layout final ao ArcGIS","pendente",false,[]),
+      Sk("u1a8","Incorporação do mapa","pendente",false,[]),
+      Sk("u1a9","Aprovação final","pendente",false,[]),
+    ]},
+    {id:"e1b",nome:"Conteúdo / Marketing",expanded:false,microetapas:[
+      Sk("u1b1","Alinhamento Rômulo","pendente",false,[]),
+      Sk("u1b2","1ª proposta","pendente",false,[]),
+      Sk("u1b3","Ajustes na 1ª proposta","pendente",false,[]),
+      Sk("u1b4","2ª proposta","pendente",false,[]),
+      Sk("u1b5","Elaboração do conteúdo técnico","pendente",false,[]),
+      Sk("u1b6","Validação do conteúdo","pendente",false,[]),
+    ]},
+    {id:"e1c",nome:"Mapa",expanded:false,microetapas:[
+      Sk("u1c1","Definição dos objetivos/ferramentas de cada mapa","pendente",false,[]),
+      Sk("u1c2","Mapeamento dos indicadores","pendente",false,[]),
+      Sk("u1c3","Ingestão dos indicadores","pendente",false,[]),
+      Sk("u1c4","Proposta de visualização","pendente",false,[]),
+      Sk("u1c5","Apresentação da proposta de visualização","pendente",false,[]),
+      Sk("u1c6","Ajustes da proposta de visualização","pendente",false,[]),
+      Sk("u1c7","Apresentação versão final","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m2",nome:"2. Tela Análise de Infraestrutura",etapas:[
+    {id:"e2a",nome:"Mapa",expanded:true,microetapas:[
+      Sk("u2a1","Sugestão de medidas a partir dos shapes","pendente",true,[
+        Sb("s2a1","Sugestão de medidas via tabela de atributos (xlsx)","pendente","2026-04-04"),
+        Sb("s2a2","Validação das medidas (xlsx)","pendente","2026-04-04"),
+        Sb("s2a3","Repasse para Imagem incorporar no Experience Builder","pendente","2026-04-04"),
+        Sb("s2a4","Validação da equipe","pendente","2026-04-04"),
+      ]),
+      Sk("u2a2","Mapeamento dos indicadores","pendente",false,[]),
+      Sk("u2a3","Consumo dos indicadores","pendente",false,[]),
+      Sk("u2a4","Proposta de visualização","pendente",false,[]),
+      Sk("u2a5","Apresentação da proposta de visualização","pendente",false,[]),
+      Sk("u2a6","Ajustes da proposta de visualização","pendente",false,[]),
+      Sk("u2a7","Apresentação versão final","pendente",false,[]),
+    ]},
+    {id:"e2b",nome:"Layout / Estrutura",expanded:false,microetapas:[
+      Sk("u2b1","Proposta layout","pendente",false,[]),
+      Sk("u2b2","Incorporação do layout ao ArcGIS","pendente",false,[]),
+      Sk("u2b3","Sugestões de ajustes do layout","pendente",false,[]),
+      Sk("u2b4","Proposta final do layout","pendente",false,[]),
+      Sk("u2b5","Incorporação do layout final ao ArcGIS","pendente",false,[]),
+      Sk("u2b6","Aprovação final","pendente",false,[]),
+    ]},
+    {id:"e2c",nome:"Conteúdo / Marketing",expanded:false,microetapas:[
+      Sk("u2c1","Alinhamento Rômulo","pendente",false,[]),
+      Sk("u2c2","1ª proposta","pendente",false,[]),
+      Sk("u2c3","Ajustes na 1ª proposta","pendente",false,[]),
+      Sk("u2c4","2ª proposta final","pendente",false,[]),
+      Sk("u2c5","Elaboração do conteúdo técnico [se houver]","pendente",false,[]),
+      Sk("u2c6","Validação da tela","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m3",nome:"3. Qualificação de Dados",etapas:[
+    {id:"e3a",nome:"Infraestruturas",expanded:true,microetapas:[
+      Sk("u3a0","Padronização dos dados (OS Imagem)","pendente",false,[]),
+      Sk("u3a1","ES — Portos","em_andamento",true,[
+        Sb("s3a1","Qualificação excel","concluida","2026-04-01"),
+        Sb("s3a2","Ajustes ArcGIS","pendente","2026-04-01"),
+      ]),
+      Sk("u3a2","ES — Portos (novos pontos)","pendente",true,[
+        Sb("s3a3","Mapeamento","pendente",""),
+        Sb("s3a4","Ingestão","pendente",""),
+      ]),
+      Sk("u3a3","ES — Ferrovias","pendente",false,[]),
+      Sk("u3a4","ES — Ferrovias (novos pontos)","pendente",true,[
+        Sb("s3a5","Mapeamento","pendente",""),
+        Sb("s3a6","Ingestão","pendente",""),
+      ]),
+      Sk("u3a5","ES — Aeroportos","pendente",false,[]),
+      Sk("u3a6","ES — Rodovias","pendente",false,[]),
+      Sk("u3a7","RJ — Portos","pendente",false,[]),
+      Sk("u3a8","RJ — Ferrovias","pendente",false,[]),
+      Sk("u3a9","RJ — Aeroportos","pendente",false,[]),
+      Sk("u3a10","RJ — Rodovias","pendente",false,[]),
+      Sk("u3a11","SP — Portos","pendente",false,[]),
+      Sk("u3a12","SP — Ferrovias","pendente",false,[]),
+      Sk("u3a13","SP — Aeroportos","pendente",false,[]),
+      Sk("u3a14","SP — Rodovias","pendente",false,[]),
+      Sk("u3a15","MG — Portos (Porto Seco)","pendente",false,[]),
+      Sk("u3a16","MG — Ferrovias","pendente",false,[]),
+      Sk("u3a17","MG — Aeroportos","pendente",false,[]),
+      Sk("u3a18","MG — Rodovias","pendente",false,[]),
+      Sk("u3a19","BA — Portos","pendente",false,[]),
+      Sk("u3a20","BA — Ferrovias","pendente",false,[]),
+      Sk("u3a21","BA — Aeroportos","pendente",false,[]),
+      Sk("u3a22","BA — Rodovias","pendente",false,[]),
+      Sk("u3a23","GO — Portos (Porto Seco)","pendente",false,[]),
+      Sk("u3a24","GO — Ferrovias","pendente",false,[]),
+      Sk("u3a25","GO — Aeroportos","pendente",false,[]),
+      Sk("u3a26","GO — Rodovias","pendente",false,[]),
+      Sk("u3a27","Verificação e ajustes finais","pendente",false,[]),
+    ]},
+    {id:"e3b",nome:"Socioeconômicos",expanded:false,microetapas:[
+      Sk("u3b1","Definição dos dados","concluida",true,[
+        Sb("s3b1","Rais Brasil","pendente","2026-03-20"),
+        Sb("s3b2","IBGE Brasil","pendente","2026-03-20"),
+        Sb("s3b3","Comex BR","pendente","2026-03-20"),
+        Sb("s3b4","IAN ES","pendente","2026-03-20"),
+      ]),
+      Sk("u3b2","Estruturação excel","pendente",false,[]),
+      Sk("u3b3","Ingestão no ArcGIS","pendente",false,[]),
+      Sk("u3b4","Verificação dos ajustes","pendente",false,[]),
+    ]},
+    {id:"e3c",nome:"Movimentação",expanded:false,microetapas:[
+      Sk("u3c1","Portos — Mapeamento dos dados","pendente",false,[]),
+      Sk("u3c2","Portos — Download e tratamento","pendente",false,[]),
+      Sk("u3c3","Portos — Consumo BI","pendente",false,[]),
+      Sk("u3c4","Aeroportos — Mapeamento dos dados","pendente",false,[]),
+      Sk("u3c5","Aeroportos — Download e tratamento","pendente",false,[]),
+      Sk("u3c6","Aeroportos — Consumo BI","pendente",false,[]),
+      Sk("u3c7","Rodovias — Mapeamento dos dados","pendente",false,[]),
+      Sk("u3c8","Rodovias — Download e tratamento","pendente",false,[]),
+      Sk("u3c9","Rodovias — Consumo BI","pendente",false,[]),
+      Sk("u3c10","Ferrovias — Mapeamento dos dados","pendente",false,[]),
+      Sk("u3c11","Ferrovias — Download e tratamento","pendente",false,[]),
+      Sk("u3c12","Ferrovias — Consumo BI","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m4",nome:"4. Dashboard Movimentação",etapas:[
+    {id:"e4a",nome:"Dashboard Movimentação",expanded:true,microetapas:[
+      Sk("u4a1","Portos — Proposta de gráficos","pendente",false,[]),
+      Sk("u4a2","Portos — Elaboração da tela","pendente",false,[]),
+      Sk("u4a3","Portos — Ajustes da tela","pendente",false,[]),
+      Sk("u4a4","Portos — Tela final","pendente",false,[]),
+      Sk("u4a5","Aeroportos — Proposta de gráficos","pendente",false,[]),
+      Sk("u4a6","Aeroportos — Elaboração da tela","pendente",false,[]),
+      Sk("u4a7","Aeroportos — Ajustes da tela","pendente",false,[]),
+      Sk("u4a8","Aeroportos — Tela final","pendente",false,[]),
+      Sk("u4a9","Rodovias — Proposta de gráficos","pendente",false,[]),
+      Sk("u4a10","Rodovias — Elaboração da tela","pendente",false,[]),
+      Sk("u4a11","Rodovias — Ajustes da tela","pendente",false,[]),
+      Sk("u4a12","Rodovias — Tela final","pendente",false,[]),
+      Sk("u4a13","Ferrovias — Proposta de gráficos","pendente",false,[]),
+      Sk("u4a14","Ferrovias — Elaboração da tela","pendente",false,[]),
+      Sk("u4a15","Ferrovias — Ajustes na tela","pendente",false,[]),
+      Sk("u4a16","Ferrovias — Tela final","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m5",nome:"5. Tela Movimentação",etapas:[
+    {id:"e5a",nome:"Layout / Estrutura",expanded:true,microetapas:[
+      Sk("u5a1","Integração Dashboard com ArcGIS","pendente",false,[]),
+      Sk("u5a2","Proposta layout","pendente",false,[]),
+      Sk("u5a3","Incorporação do layout ao ArcGIS","pendente",false,[]),
+      Sk("u5a4","Sugestões de ajustes do layout","pendente",false,[]),
+      Sk("u5a5","Proposta final do layout","pendente",false,[]),
+      Sk("u5a6","Incorporação do layout final ao ArcGIS","pendente",false,[]),
+      Sk("u5a7","Aprovação final","pendente",false,[]),
+    ]},
+    {id:"e5b",nome:"Conteúdo / Marketing",expanded:false,microetapas:[
+      Sk("u5b1","Alinhamento Rômulo","pendente",false,[]),
+      Sk("u5b2","1ª proposta","pendente",false,[]),
+      Sk("u5b3","Ajustes na 1ª proposta","pendente",false,[]),
+      Sk("u5b4","2ª proposta final","pendente",false,[]),
+      Sk("u5b5","Elaboração do conteúdo técnico [se houver]","pendente",false,[]),
+      Sk("u5b6","Validação da tela","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m6",nome:"6. Tela Cadernos Temáticos",etapas:[
+    {id:"e6a",nome:"Layout / Estrutura",expanded:true,microetapas:[
+      Sk("u6a1","Proposta layout","pendente",false,[]),
+      Sk("u6a2","Incorporação do layout ao ArcGIS","pendente",false,[]),
+      Sk("u6a3","Sugestões de ajustes do layout","pendente",false,[]),
+      Sk("u6a4","Proposta final do layout","pendente",false,[]),
+      Sk("u6a5","Incorporação do layout final ao ArcGIS","pendente",false,[]),
+      Sk("u6a6","Aprovação final","pendente",false,[]),
+    ]},
+    {id:"e6b",nome:"Conteúdo / Marketing",expanded:false,microetapas:[
+      Sk("u6b1","Definição das informações do Caderno","pendente",false,[]),
+      Sk("u6b2","Alinhamento Rômulo","pendente",false,[]),
+      Sk("u6b3","Elaboração do conteúdo técnico","pendente",false,[]),
+      Sk("u6b4","1ª proposta","pendente",false,[]),
+      Sk("u6b5","Ajustes na 1ª proposta","pendente",false,[]),
+      Sk("u6b6","2ª proposta final","pendente",false,[]),
+      Sk("u6b7","Validação da tela","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m7",nome:"7. Tela Sobre o Atlas",etapas:[
+    {id:"e7a",nome:"Layout / Estrutura",expanded:true,microetapas:[
+      Sk("u7a1","Proposta layout","pendente",false,[]),
+      Sk("u7a2","Incorporação do layout ao ArcGIS","pendente",false,[]),
+      Sk("u7a3","Sugestões de ajustes do layout","pendente",false,[]),
+      Sk("u7a4","Proposta final do layout","pendente",false,[]),
+      Sk("u7a5","Incorporação do layout final ao ArcGIS","pendente",false,[]),
+      Sk("u7a6","Aprovação final","pendente",false,[]),
+    ]},
+    {id:"e7b",nome:"Conteúdo / Marketing",expanded:false,microetapas:[
+      Sk("u7b1","Definição das informações","pendente",false,[]),
+      Sk("u7b2","Alinhamento Rômulo","pendente",false,[]),
+      Sk("u7b3","Elaboração do conteúdo técnico","pendente",false,[]),
+      Sk("u7b4","1ª proposta","pendente",false,[]),
+      Sk("u7b5","Ajustes na 1ª proposta","pendente",false,[]),
+      Sk("u7b6","2ª proposta final","pendente",false,[]),
+      Sk("u7b7","Validação da tela","pendente",false,[]),
+    ]},
+  ]},
+  {id:"m8",nome:"Versão Celular, Testes & Lançamento",etapas:[
+    {id:"e8a",nome:"Versão Celular",expanded:true,microetapas:[
+      Sk("u8a1","Tela Home","pendente",false,[]),
+      Sk("u8a2","Tela Análise de Infraestrutura","pendente",false,[]),
+      Sk("u8a3","Tela Movimentação","pendente",false,[]),
+      Sk("u8a4","Tela Cadernos Temáticos","pendente",false,[]),
+      Sk("u8a5","Tela Sobre o Atlas","pendente",false,[]),
+    ]},
+    {id:"e8b",nome:"Testes pré-lançamento",expanded:false,microetapas:[
+      Sk("u8b1","Velocidade de navegação","pendente",false,[]),
+      Sk("u8b2","Usabilidade ArcGIS e PowerBI","pendente",false,[]),
+      Sk("u8b3","Adaptabilidade às diferentes telas","pendente",false,[]),
+      Sk("u8b4","Usabilidade no celular","pendente",false,[]),
+    ]},
+    {id:"e8c",nome:"Finalização & Lançamento",expanded:false,microetapas:[
+      Sk("u8c1","Finalização","pendente",false,[]),
+      Sk("u8c2","Lançamento","pendente",false,[]),
+    ]},
+  ]},
+];
+
+function ProgressBar({pct,color,height=6}){
+  return <div style={{background:C.border,borderRadius:99,height,overflow:"hidden",flexShrink:0}}>
+    <div style={{width:`${pct}%`,height:"100%",background:pct===100?C.green:color,borderRadius:99,transition:"width .35s"}}/>
+  </div>;
+}
+function Toast({msg,type}){
+  return <div style={{position:"fixed",bottom:24,right:24,background:type==="error"?C.red:C.green,color:"#fff",padding:"10px 18px",borderRadius:8,fontSize:13,fontWeight:500,boxShadow:"0 4px 16px rgba(0,0,0,.2)",zIndex:300}}>{msg}</div>;
+}
+function EditInput({value,onChange,onSave,style={}}){
+  return <input autoFocus value={value} onChange={e=>onChange(e.target.value)} onBlur={onSave} onKeyDown={e=>{if(e.key==="Enter"||e.key==="Escape")onSave();}} style={{fontSize:"inherit",fontWeight:"inherit",border:"none",borderBottom:`2px solid ${C.blue}`,outline:"none",background:"transparent",width:"100%",padding:0,...style}}/>;
+}
+function Btn({children,onClick,bg,border,color,title,disabled}){
+  return <button onClick={onClick} title={title} disabled={disabled} style={{padding:"5px 11px",background:bg,border:`1px solid ${border}`,borderRadius:6,cursor:disabled?"not-allowed":"pointer",fontSize:12,color,fontWeight:500,whiteSpace:"nowrap",opacity:disabled?.6:1}}>{children}</button>;
+}
+function IBtn({children,onClick,bg,color,title,disabled}){
+  return <button onClick={onClick} title={title} disabled={disabled} style={{width:23,height:23,borderRadius:5,border:"none",background:bg,color,cursor:disabled?"not-allowed":"pointer",fontSize:11,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,opacity:disabled?.5:1}}>{children}</button>;
+}
+
+const MM={row:78,col:[0,210,420,640],nw:195,nh:60,sh:88};
+function computeMindMap(macro){
+  const{row,col,nw,nh,sh}=MM;
+  const nodes=[],edges=[];let leaf=0;
+  const etapaData=macro.etapas.map(etapa=>{
+    const es=leaf;
+    const microData=etapa.microetapas.map(micro=>{
+      const ms=leaf;const subs=micro.subtarefas||[];
+      if(!subs.length){leaf++;return{micro,ms,me:leaf,subs};}
+      subs.forEach(()=>leaf++);return{micro,ms,me:leaf,subs};
+    });
+    if(!etapa.microetapas.length)leaf++;
+    return{etapa,es,ee:leaf,microData};
+  });
+  if(!macro.etapas.length)leaf++;
+  const total=leaf;const macY=(total-1)/2*row+row/2;
+  nodes.push({id:"macro",type:"macro",data:macro,x:col[0],y:macY-nh/2,w:nw,h:nh});
+  etapaData.forEach(({etapa,es,ee,microData})=>{
+    const ey=(es+ee-1)/2*row+row/2;
+    nodes.push({id:"e"+etapa.id,type:"etapa",data:etapa,x:col[1],y:ey-nh/2,w:nw,h:nh});
+    edges.push({x1:col[0]+nw,y1:macY,x2:col[1],y2:ey});
+    microData.forEach(({micro,ms,me,subs})=>{
+      const my=(ms+me-1)/2*row+row/2;
+      nodes.push({id:"u"+micro.id,type:"micro",data:micro,x:col[2],y:my-nh/2,w:nw,h:nh});
+      edges.push({x1:col[1]+nw,y1:ey,x2:col[2],y2:my});
+      if(subs.length){subs.forEach((sub,si)=>{
+        const sy=(ms+si)*row+row/2;
+        nodes.push({id:"s"+sub.id,type:"sub",data:sub,x:col[3],y:sy-sh/2,w:nw,h:sh});
+        edges.push({x1:col[2]+nw,y1:my,x2:col[3],y2:sy});
+      });}
+    });
+  });
+  return{nodes,edges,totalH:Math.max(total*row+row,300),totalW:col[3]+nw+24};
+}
+function MindMapView({macros,selId,projDeadline}){
+  const sel=macros.find(m=>m.id===selId);
+  if(!sel)return null;
+  const{nodes,edges,totalH,totalW}=computeMindMap(sel);
+  const cols=["Macroetapa","Etapa intermediária","Microetapa","Sub-atividade"];
+  return(
+    <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+      <div style={{display:"flex",padding:"8px 24px",borderBottom:`1px solid ${C.border}`,flexShrink:0}}>
+        {cols.map((c,i)=><div key={c} style={{width:MM.nw,marginLeft:i===0?MM.col[0]:MM.col[i]-MM.col[i-1]-MM.nw,fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.07em",color:C.gray}}>{c}</div>)}
+      </div>
+      <div style={{display:"flex",gap:12,padding:"6px 24px",borderBottom:`1px solid ${C.border}`,alignItems:"center",flexShrink:0,background:C.light}}>
+        <span style={{fontSize:10,color:C.gray,fontWeight:600}}>RISCO:</span>
+        {[["🔴","Alto"],["🟠","Moderado"],["🟡","Médio"],["🟢","Baixo"],["–","Sem prazo"]].map(([icon,label])=>(
+          <span key={label} style={{fontSize:10,color:C.gray,display:"flex",alignItems:"center",gap:3}}>{icon} {label}</span>
+        ))}
+      </div>
+      <div style={{flex:1,overflowX:"auto",overflowY:"auto"}}>
+        <div style={{position:"relative",width:totalW+48,height:totalH,padding:"0 24px",boxSizing:"border-box"}}>
+          <svg style={{position:"absolute",top:0,left:0,width:"100%",height:totalH,pointerEvents:"none"}}>
+            {edges.map((e,i)=>{const mx=(e.x1+e.x2+48)/2;return <path key={i} d={`M${e.x1+24},${e.y1} C${mx},${e.y1} ${mx},${e.y2} ${e.x2+24},${e.y2}`} fill="none" stroke={C.border} strokeWidth={1.5}/>;})}</svg>
+          {nodes.map(n=>{
+            const{type,data,x,y,w,h}=n;
+            const pct=type==="macro"?macroPct(data):type==="etapa"?etapaPct(data):type==="micro"?microPct(data):null;
+            const risk=type==="etapa"?etapaRisk(data,projDeadline):type==="sub"?subRisk(data,projDeadline):null;
+            const bc=type==="macro"?C.blue:type==="etapa"?(risk?.color||C.border):type==="micro"?C.amber:(risk?.color||C.border);
+            const bg=type==="macro"?C.blue+"11":type==="sub"&&risk?.level==="overdue"?"#FEE2E2":"#fff";
+            return(
+              <div key={n.id} style={{position:"absolute",left:x+24,top:y,width:w,height:h,background:bg,border:`1.5px solid ${bc}`,borderRadius:9,padding:"7px 10px",boxShadow:"0 1px 5px rgba(0,0,0,.06)",display:"flex",flexDirection:"column",justifyContent:"space-between",boxSizing:"border-box"}}>
+                <div style={{fontSize:type==="macro"?13:11,fontWeight:type==="macro"?700:600,color:type==="macro"?C.blue:C.text,lineHeight:1.3,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}} title={data.nome}>{data.nome}</div>
+                {type==="sub"?(
+                  <div style={{display:"flex",flexDirection:"column",gap:2}}>
+                    <div style={{display:"flex",gap:6,alignItems:"center"}}>
+                      {data.responsavel&&<span style={{fontSize:9,color:C.gray,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>👤 {data.responsavel}</span>}
+                      <span style={{fontSize:9,padding:"1px 5px",borderRadius:10,background:STATUS[data.status].bg,color:STATUS[data.status].dot,fontWeight:600,flexShrink:0}}>{STATUS[data.status].label}</span>
+                    </div>
+                    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                      <span style={{fontSize:9,color:C.gray}}>{data.dataFim?fmtDate(data.dataFim):""}</span>
+                      {risk&&<span style={{fontSize:9,fontWeight:700,color:risk.color,flexShrink:0}}>{risk.icon} {risk.label}</span>}
+                    </div>
+                  </div>
+                ):(
+                  <div style={{display:"flex",alignItems:"center",gap:5}}>
+                    {pct!==null&&<><div style={{flex:1}}><ProgressBar pct={pct} color={type==="macro"?C.blue:C.amber} height={4}/></div><span style={{fontSize:10,fontWeight:700,color:pct===100?C.green:C.gray,minWidth:24}}>{pct}%</span></>}
+                    {risk&&<span style={{fontSize:11,flexShrink:0}} title={risk.label}>{risk.icon}</span>}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function App(){
+  const[macros,setMacros]=useState(null);
+  const[selId,setSelId]=useState("m0");
+  const[tab,setTab]=useState("lista");
+  const[projDeadline,setProjDeadline]=useState("2026-05-25");
+  const[editing,setEditing]=useState(null);
+  const[toast,setToast]=useState(null);
+  const[exportOpen,setExportOpen]=useState(false);
+  const[filters,setFilters]=useState({resp:"",status:"",risk:""});
+  const[dirty,setDirty]=useState(false);
+  const[saving,setSaving]=useState(false);
+  const[loading,setLoading]=useState(true);
+
+  const setF=(k,v)=>setFilters(f=>({...f,[k]:v}));
+  const hasFilter=Object.values(filters).some(Boolean);
+
+  useEffect(()=>{
+    (async()=>{
+      try{
+        const data=await loadFromBin();
+        if(data&&data.macros){setMacros(data.macros);setSelId(data.selId||"m0");setProjDeadline(data.pd||"2026-05-25");}
+        else setMacros(SEED);
+      }catch(e){console.error(e);setMacros(SEED);}
+      setLoading(false);
+    })();
+  },[]);
+
+  const notify=(msg,type="success")=>{setToast({msg,type});setTimeout(()=>setToast(null),3000);};
+
+  const persist=(m,s=selId,pd=projDeadline)=>{
+    setMacros(m);setSelId(s);setProjDeadline(pd);setDirty(true);
+  };
+
+  const handleSave=async()=>{
+    setSaving(true);
+    try{
+      await saveToBin({macros,selId,pd:projDeadline});
+      setDirty(false);
+      notify("Alterações salvas com sucesso!");
+    }catch(e){notify("Erro ao salvar: "+e.message,"error");}
+    setSaving(false);
+  };
+
+  if(loading)return(
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",flexDirection:"column",gap:12,color:C.gray}}>
+      <div style={{width:36,height:36,border:`3px solid ${C.border}`,borderTop:`3px solid ${C.blue}`,borderRadius:"50%",animation:"spin 1s linear infinite"}}/>
+      <span style={{fontSize:13}}>Carregando dados…</span>
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+    </div>
+  );
+
+  const sel=macros.find(m=>m.id===selId);
+  const updateSel=fn=>persist(macros.map(m=>m.id===selId?fn(m):m));
+  const mapE=fn=>m=>({...m,etapas:m.etapas.map(fn)});
+  const mapU=(eId,fn)=>mapE(e=>e.id!==eId?e:{...e,microetapas:e.microetapas.map(fn)});
+
+  const toggleMicro=(eId,uId)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,status:NEXT[u.status]}));
+  const toggleSub=(eId,uId,sId)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,subtarefas:u.subtarefas.map(s=>s.id!==sId?s:{...s,status:NEXT[s.status]})}));
+  const toggleEtapa=eId=>updateSel(mapE(e=>e.id!==eId?e:{...e,expanded:!e.expanded}));
+  const toggleMicroExp=(eId,uId)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,expanded:!u.expanded}));
+
+  const addMacro=()=>{const id=uid();const nm=[...macros,{id,nome:"Nova macroetapa",etapas:[]}];persist(nm,id);setSelId(id);setEditing({type:"macro",id,text:"Nova macroetapa"});};
+  const addEtapa=()=>{const id=uid();updateSel(m=>({...m,etapas:[...m.etapas,{id,nome:"Nova etapa",expanded:true,microetapas:[]}]}));setEditing({type:"etapa",id,text:"Nova etapa"});};
+  const addMicro=eId=>{const id=uid();updateSel(mapE(e=>e.id!==eId?e:{...e,microetapas:[...e.microetapas,{id,nome:"Nova microetapa",status:"pendente",expanded:true,subtarefas:[]}]}));setEditing({type:"micro",id,text:"Nova microetapa"});};
+  const addSub=(eId,uId)=>{const id=uid();updateSel(mapU(eId,u=>u.id!==uId?u:{...u,expanded:true,subtarefas:[...(u.subtarefas||[]),{id,nome:"Nova sub-atividade",responsavel:"",status:"pendente",dataInicio:"",dataFim:""}]}));setEditing({type:"sub",id,text:"Nova sub-atividade"});};
+
+  const delMacro=id=>{const nm=macros.filter(m=>m.id!==id);persist(nm,nm[0]?.id||null);setSelId(nm[0]?.id||null);};
+  const delEtapa=eId=>updateSel(m=>({...m,etapas:m.etapas.filter(e=>e.id!==eId)}));
+  const delMicro=(eId,uId)=>updateSel(mapE(e=>e.id!==eId?e:{...e,microetapas:e.microetapas.filter(u=>u.id!==uId)}));
+  const delSub=(eId,uId,sId)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,subtarefas:u.subtarefas.filter(s=>s.id!==sId)}));
+
+  const setResp=(eId,uId,sId,val)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,subtarefas:u.subtarefas.map(s=>s.id!==sId?s:{...s,responsavel:val})}));
+  const setDate=(eId,uId,sId,field,val)=>updateSel(mapU(eId,u=>u.id!==uId?u:{...u,subtarefas:u.subtarefas.map(s=>s.id!==sId?s:{...s,[field]:val})}));
+
+  const saveEdit=()=>{
+    if(!editing)return;
+    const{type,id,text}=editing;const v=text.trim()||"Sem nome";
+    if(type==="macro")persist(macros.map(m=>m.id===id?{...m,nome:v}:m));
+    else if(type==="etapa")updateSel(mapE(e=>e.id===id?{...e,nome:v}:e));
+    else if(type==="micro")updateSel(mapE(e=>({...e,microetapas:e.microetapas.map(u=>u.id===id?{...u,nome:v}:u)})));
+    else updateSel(mapE(e=>({...e,microetapas:e.microetapas.map(u=>({...u,subtarefas:(u.subtarefas||[]).map(s=>s.id===id?{...s,nome:v}:s)}))})));
+    setEditing(null);
+  };
+
+  const exportText=()=>{
+    if(!sel)return"";
+    const lines=[`# ${sel.nome} — ${macroPct(sel)}% concluído\n`];
+    sel.etapas.forEach(e=>{
+      const er=etapaRisk(e,projDeadline);
+      lines.push(`## ${e.nome} — ${etapaPct(e)}% | ${er.icon} ${er.label}`);
+      e.microetapas.forEach(u=>{
+        const ic=u.status==="concluida"?"✅":u.status==="em_andamento"?"🔄":"⬜";
+        lines.push(`  ${ic} ${u.nome}${u.subtarefas?.length?` (${microPct(u)}%)`:"" }`);
+        (u.subtarefas||[]).forEach(s=>{
+          const si=s.status==="concluida"?"✅":s.status==="em_andamento"?"🔄":"⬜";
+          const sr=subRisk(s,projDeadline);
+          lines.push(`      ${si} ${s.nome}${s.responsavel?` [${s.responsavel}]`:""}${s.dataFim?` | até ${fmtDate(s.dataFim)}`:""}${s.dataFim?` | ${sr.label}`:""}`);
+        });
+      });lines.push("");
+    });
+    return lines.join("\n");
+  };
+
+  const allResps=[...new Set(sel?.etapas.flatMap(e=>e.microetapas.flatMap(u=>(u.subtarefas||[]).map(s=>s.responsavel).filter(Boolean)))||[])];
+  const filterEtapas=etapas=>{
+    if(!hasFilter)return etapas;
+    return etapas.map(e=>{
+      const micros=e.microetapas.map(u=>{
+        const hasSubs=u.subtarefas?.length>0;
+        if(hasSubs){
+          const subs=(u.subtarefas||[]).filter(s=>{
+            const rk=subRisk(s,projDeadline);
+            return(!filters.resp||s.responsavel===filters.resp)&&(!filters.status||s.status===filters.status)&&(!filters.risk||rk.level===filters.risk);
+          });
+          if(!subs.length)return null;
+          return{...u,subtarefas:subs,expanded:true};
+        }else{
+          return(!filters.status||u.status===filters.status)&&!filters.resp&&!filters.risk?u:null;
+        }
+      }).filter(Boolean);
+      if(!micros.length)return null;
+      return{...e,microetapas:micros,expanded:true};
+    }).filter(Boolean);
+  };
+
+  const visibleEtapas=filterEtapas(sel?.etapas||[]);
+  const macPct=sel?macroPct(sel):0;
+  const allSubs=sel?.etapas.flatMap(e=>e.microetapas.flatMap(u=>u.subtarefas||[]))||[];
+  const doneSubs=allSubs.filter(s=>s.status==="concluida");
+  const riskOpts=[{v:"overdue",l:"🔴 Risco alto"},{v:"high",l:"🟠 Moderado"},{v:"medium",l:"🟡 Médio"},{v:"low",l:"🟢 Baixo"},{v:"none",l:"— Sem prazo"},{v:"done",l:"✓ Concluída"}];
+
+  return(
+    <div style={{display:"flex",height:"100vh",fontFamily:"Inter,system-ui,sans-serif",fontSize:14,color:C.text,background:"#fff",overflow:"hidden"}}>
+      {/* SIDEBAR */}
+      <div style={{width:196,background:C.blue,display:"flex",flexDirection:"column",flexShrink:0}}>
+        <div style={{padding:"16px 13px 10px",borderBottom:"1px solid rgba(255,255,255,.1)"}}>
+          <div style={{fontSize:9,fontWeight:700,letterSpacing:".1em",color:"rgba(255,255,255,.4)",textTransform:"uppercase"}}>Atlas da</div>
+          <div style={{fontSize:14,fontWeight:700,color:"#fff",marginTop:2}}>Infraestrutura ES</div>
+        </div>
+        <div style={{flex:1,overflowY:"auto",padding:"5px 0"}}>
+          {macros.map(m=>{const p=macroPct(m);const isSel=m.id===selId;const mr=macroRisk(m,projDeadline);
+            return <div key={m.id} onClick={()=>persist(macros,m.id)} style={{padding:"8px 12px",cursor:"pointer",borderLeft:`3px solid ${isSel?C.green:"transparent"}`,background:isSel?"rgba(255,255,255,.11)":"transparent"}}>
+              <div style={{color:"#fff",fontWeight:isSel?600:400,fontSize:12,marginBottom:4}}>{m.nome}</div>
+              <ProgressBar pct={p} color={C.amber} height={3}/>
+              <div style={{display:"flex",justifyContent:"space-between",marginTop:3}}>
+                <span style={{color:"rgba(255,255,255,.4)",fontSize:10}}>{p}%</span>
+                <span style={{fontSize:10,color:mr.color,fontWeight:600}}>{mr.label}</span>
+              </div>
+            </div>;
+          })}
+        </div>
+        <div style={{padding:"8px 12px",borderTop:"1px solid rgba(255,255,255,.1)"}}>
+          <button onClick={addMacro} style={{width:"100%",padding:6,background:"rgba(255,255,255,.09)",border:"1px dashed rgba(255,255,255,.25)",borderRadius:6,color:"rgba(255,255,255,.7)",cursor:"pointer",fontSize:11}}>+ Macroetapa</button>
+        </div>
+      </div>
+
+      {/* MAIN */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden",minWidth:0}}>
+        {sel&&<div style={{padding:"11px 18px 9px",borderBottom:`1px solid ${C.border}`,background:"#fff",flexShrink:0}}>
+          <div style={{display:"flex",alignItems:"flex-start",gap:10}}>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:9,fontWeight:700,letterSpacing:".08em",textTransform:"uppercase",color:C.gray,marginBottom:3}}>Macroetapa</div>
+              {editing?.type==="macro"&&editing.id===sel.id
+                ?<EditInput value={editing.text} onChange={t=>setEditing({...editing,text:t})} onSave={saveEdit} style={{fontSize:16,fontWeight:700}}/>
+                :<h2 onDoubleClick={()=>setEditing({type:"macro",id:sel.id,text:sel.nome})} style={{margin:0,fontSize:16,fontWeight:700,color:C.blue,cursor:"default"}}>{sel.nome}</h2>}
+              <div style={{display:"flex",alignItems:"center",gap:8,marginTop:6}}>
+                <div style={{width:150}}><ProgressBar pct={macPct} color={C.blue} height={6}/></div>
+                <span style={{fontWeight:700,color:macPct===100?C.green:C.blue,fontSize:13}}>{macPct}%</span>
+                {allSubs.length>0&&<span style={{color:C.gray,fontSize:11}}>{doneSubs.length}/{allSubs.length} sub-atividades</span>}
+              </div>
+            </div>
+            <div style={{display:"flex",gap:3,alignSelf:"flex-start"}}>
+              {[["lista","📋 Lista"],["mapa","🧠 Mapa"]].map(([t,l])=>(
+                <button key={t} onClick={()=>setTab(t)} style={{padding:"5px 10px",borderRadius:6,border:`1px solid ${tab===t?C.blue:C.border}`,background:tab===t?C.blue:"#fff",color:tab===t?"#fff":C.gray,cursor:"pointer",fontSize:11,fontWeight:tab===t?600:400}}>{l}</button>
+              ))}
+            </div>
+            <div style={{display:"flex",flexDirection:"column",gap:4,flexShrink:0}}>
+              <div style={{display:"flex",alignItems:"center",gap:5}}>
+                <span style={{fontSize:10,color:C.gray,whiteSpace:"nowrap"}}>🏁 Prazo:</span>
+                <input type="date" value={projDeadline} onChange={e=>persist(macros,selId,e.target.value)} style={{fontSize:11,border:`1px solid ${C.border}`,borderRadius:5,padding:"3px 6px",outline:"none"}}/>
+              </div>
+              <div style={{display:"flex",gap:4,justifyContent:"flex-end"}}>
+                <Btn onClick={()=>setExportOpen(true)} bg="#fff" border={C.border} color={C.text}>📋 Exportar</Btn>
+                {tab==="lista"&&<Btn onClick={addEtapa} bg={C.blue} border={C.blue} color="#fff">+ Etapa</Btn>}
+                <button onClick={handleSave} disabled={saving} style={{padding:"5px 13px",background:dirty?C.green:"#fff",border:`1px solid ${dirty?C.green:C.border}`,borderRadius:6,cursor:saving?"wait":"pointer",fontSize:12,color:dirty?"#fff":C.gray,fontWeight:600,whiteSpace:"nowrap",transition:"all .2s"}}>
+                  {saving?"⏳ Salvando…":dirty?"💾 Salvar":"✓ Salvo"}
+                </button>
+                <Btn onClick={()=>delMacro(sel.id)} bg="#fff" border="#FEE2E2" color={C.red}>🗑</Btn>
+              </div>
+            </div>
+          </div>
+        </div>}
+
+        {tab==="lista"&&sel&&<div style={{padding:"7px 18px",borderBottom:`1px solid ${C.border}`,background:hasFilter?"#EFF6FF":C.light,display:"flex",alignItems:"center",gap:8,flexShrink:0,flexWrap:"wrap"}}>
+          <span style={{fontSize:11,fontWeight:600,color:C.gray,whiteSpace:"nowrap"}}>🔍 Filtrar:</span>
+          <select value={filters.resp} onChange={e=>setF("resp",e.target.value)} style={{fontSize:11,border:`1px solid ${filters.resp?C.blue:C.border}`,borderRadius:5,padding:"3px 6px",outline:"none",background:filters.resp?"#EFF6FF":"#fff"}}>
+            <option value="">👤 Responsável (todos)</option>
+            {allResps.map(r=><option key={r} value={r}>{r}</option>)}
+          </select>
+          <select value={filters.status} onChange={e=>setF("status",e.target.value)} style={{fontSize:11,border:`1px solid ${filters.status?C.blue:C.border}`,borderRadius:5,padding:"3px 6px",outline:"none",background:filters.status?"#EFF6FF":"#fff"}}>
+            <option value="">⬛ Status (todos)</option>
+            {Object.entries(STATUS).map(([k,v])=><option key={k} value={k}>{v.label}</option>)}
+          </select>
+          <select value={filters.risk} onChange={e=>setF("risk",e.target.value)} style={{fontSize:11,border:`1px solid ${filters.risk?C.blue:C.border}`,borderRadius:5,padding:"3px 6px",outline:"none",background:filters.risk?"#EFF6FF":"#fff"}}>
+            <option value="">⚠️ Risco (todos)</option>
+            {riskOpts.map(o=><option key={o.v} value={o.v}>{o.l}</option>)}
+          </select>
+          {hasFilter&&<button onClick={()=>setFilters({resp:"",status:"",risk:""})} style={{fontSize:11,padding:"3px 8px",border:`1px solid ${C.border}`,borderRadius:5,background:"#fff",color:C.gray,cursor:"pointer"}}>✕ Limpar</button>}
+          {hasFilter&&<span style={{fontSize:11,color:C.blue,marginLeft:"auto"}}>{visibleEtapas.reduce((a,e)=>a+e.microetapas.length,0)} resultado(s)</span>}
+        </div>}
+
+        {tab==="lista"&&<div style={{flex:1,overflowY:"auto",padding:"12px 18px"}}>
+          {visibleEtapas.map(etapa=>{
+            const ep=etapaPct(etapa);const er=etapaRisk(etapa,projDeadline);
+            return <div key={etapa.id} style={{marginBottom:9,border:`1.5px solid ${er.level==="none"||er.level==="low"?C.border:er.color+"55"}`,borderRadius:9,overflow:"hidden"}}>
+              <div style={{padding:"8px 11px",background:C.light,display:"flex",alignItems:"center",gap:7}}>
+                <button onClick={()=>toggleEtapa(etapa.id)} style={{background:"none",border:"none",cursor:"pointer",fontSize:10,color:C.gray,padding:0,width:13,flexShrink:0}}>{etapa.expanded?"▼":"▶"}</button>
+                <div style={{flex:1,fontWeight:600,fontSize:12,minWidth:0}}>
+                  {editing?.type==="etapa"&&editing.id===etapa.id?<EditInput value={editing.text} onChange={t=>setEditing({...editing,text:t})} onSave={saveEdit} style={{fontWeight:600,fontSize:12}}/>
+                  :<span onDoubleClick={()=>setEditing({type:"etapa",id:etapa.id,text:etapa.nome})} style={{cursor:"default"}}>{etapa.nome}</span>}
+                </div>
+                <div style={{display:"flex",alignItems:"center",gap:5,flexShrink:0}}>
+                  <div style={{width:65}}><ProgressBar pct={ep} color={C.amber} height={4}/></div>
+                  <span style={{fontSize:11,fontWeight:600,color:ep===100?C.green:C.gray,minWidth:26}}>{ep}%</span>
+                  <span style={{fontSize:10,color:er.color,fontWeight:600,whiteSpace:"nowrap"}}>{er.icon} {er.label}</span>
+                </div>
+                <div style={{display:"flex",gap:3}}>
+                  <IBtn onClick={()=>addMicro(etapa.id)} bg="#DCFCE7" color={C.green} title="+ Micro">+</IBtn>
+                  <IBtn onClick={()=>delEtapa(etapa.id)} bg="#FEE2E2" color={C.red}>×</IBtn>
+                </div>
+              </div>
+              {etapa.expanded&&<div>
+                {!etapa.microetapas.length&&<div style={{padding:"10px 14px",color:C.gray,fontSize:12,fontStyle:"italic"}}>Sem microetapas.</div>}
+                {etapa.microetapas.map(u=>{
+                  const mp=microPct(u);const hs=u.subtarefas?.length>0;
+                  const dc=hs?(mp===100?"#2DB04C":mp>0?"#F59E0B":"#9CA3AF"):STATUS[u.status].dot;
+                  return <div key={u.id}>
+                    <div style={{padding:"6px 11px 6px 15px",borderTop:`1px solid ${C.border}`,display:"flex",alignItems:"center",gap:6,background:"#fff"}}>
+                      <button onClick={()=>toggleMicroExp(etapa.id,u.id)} style={{background:"none",border:"none",cursor:"pointer",fontSize:9,color:C.gray,padding:0,width:11,flexShrink:0}}>{u.expanded?"▼":"▶"}</button>
+                      <button onClick={()=>!hs&&toggleMicro(etapa.id,u.id)} style={{width:12,height:12,borderRadius:"50%",background:dc,border:"none",cursor:hs?"default":"pointer",flexShrink:0}}/>
+                      <div style={{flex:1,minWidth:0}}>
+                        {editing?.type==="micro"&&editing.id===u.id?<EditInput value={editing.text} onChange={t=>setEditing({...editing,text:t})} onSave={saveEdit} style={{fontSize:12}}/>
+                        :<span onDoubleClick={()=>setEditing({type:"micro",id:u.id,text:u.nome})} style={{fontSize:12,cursor:"default",textDecoration:mp===100?"line-through":"none",color:mp===100?C.gray:C.text}}>{u.nome}</span>}
+                      </div>
+                      {hs?<div style={{display:"flex",alignItems:"center",gap:4,flexShrink:0}}><div style={{width:45}}><ProgressBar pct={mp} color={C.blue} height={3}/></div><span style={{fontSize:10,color:C.gray,minWidth:20}}>{mp}%</span></div>
+                      :<span style={{fontSize:10,padding:"1px 5px",borderRadius:20,background:STATUS[u.status].bg,color:STATUS[u.status].dot,fontWeight:500,flexShrink:0}}>{STATUS[u.status].label}</span>}
+                      <IBtn onClick={()=>addSub(etapa.id,u.id)} bg="#EFF6FF" color={C.blue} title="+ Sub">⊕</IBtn>
+                      <IBtn onClick={()=>delMicro(etapa.id,u.id)} bg="#FEE2E2" color={C.red}>×</IBtn>
+                    </div>
+                    {u.expanded&&<div style={{background:"#F8FAFF",borderTop:`1px dashed ${C.border}`}}>
+                      {!(u.subtarefas||[]).length&&<div style={{padding:"8px 12px 8px 42px",color:C.gray,fontSize:11,fontStyle:"italic"}}>Sem sub-atividades.</div>}
+                      {(u.subtarefas||[]).map(s=>{
+                        const ss=STATUS[s.status];const sr=subRisk(s,projDeadline);const overdue=sr.level==="overdue";
+                        return <div key={s.id} style={{padding:"5px 11px 5px 42px",borderTop:`1px solid ${C.border}`,display:"flex",alignItems:"center",gap:5,flexWrap:"wrap",background:overdue?"#FFF5F5":"transparent"}}>
+                          <button onClick={()=>toggleSub(etapa.id,u.id,s.id)} style={{width:10,height:10,borderRadius:"50%",background:ss.dot,border:"none",cursor:"pointer",flexShrink:0}}/>
+                          <div style={{flex:1,minWidth:100}}>
+                            {editing?.type==="sub"&&editing.id===s.id?<EditInput value={editing.text} onChange={t=>setEditing({...editing,text:t})} onSave={saveEdit} style={{fontSize:11}}/>
+                            :<span onDoubleClick={()=>setEditing({type:"sub",id:s.id,text:s.nome})} style={{fontSize:11,cursor:"default",textDecoration:ss.line?"line-through":"none",color:ss.line?C.gray:C.text}}>{s.nome}</span>}
+                          </div>
+                          <input value={s.responsavel||""} onChange={e=>setResp(etapa.id,u.id,s.id,e.target.value)} placeholder="👤 Responsável" style={{fontSize:10,border:`1px solid ${C.border}`,borderRadius:4,padding:"2px 5px",outline:"none",width:96,flexShrink:0}}/>
+                          <div style={{display:"flex",alignItems:"center",gap:3,flexShrink:0}}>
+                            <input type="date" value={s.dataInicio||""} onChange={e=>setDate(etapa.id,u.id,s.id,"dataInicio",e.target.value)} title="Início" style={{fontSize:10,border:`1px solid ${C.border}`,borderRadius:4,padding:"2px 3px",outline:"none",width:108}}/>
+                            <span style={{fontSize:10,color:C.gray}}>→</span>
+                            <input type="date" value={s.dataFim||""} onChange={e=>setDate(etapa.id,u.id,s.id,"dataFim",e.target.value)} title="Prazo" style={{fontSize:10,border:`1px solid ${overdue?C.red:C.border}`,borderRadius:4,padding:"2px 3px",outline:"none",width:108,background:overdue?"#FEE2E2":"#fff"}}/>
+                          </div>
+                          <span style={{fontSize:9,padding:"1px 5px",borderRadius:10,background:sr.color+"22",color:sr.color,fontWeight:700,flexShrink:0,whiteSpace:"nowrap"}}>{sr.icon} {sr.label}</span>
+                          <span style={{fontSize:9,padding:"1px 5px",borderRadius:10,background:ss.bg,color:ss.dot,fontWeight:500,flexShrink:0}}>{ss.label}</span>
+                          <IBtn onClick={()=>delSub(etapa.id,u.id,s.id)} bg="#FEE2E2" color={C.red}>×</IBtn>
+                        </div>;
+                      })}
+                    </div>}
+                  </div>;
+                })}
+              </div>}
+            </div>;
+          })}
+          {!visibleEtapas.length&&<div style={{textAlign:"center",padding:40,color:C.gray}}>
+            <div style={{fontSize:32,marginBottom:8}}>{hasFilter?"🔍":"📂"}</div>
+            <div>{hasFilter?"Nenhuma atividade encontrada com esses filtros.":"Nenhuma etapa ainda."}</div>
+            {hasFilter&&<button onClick={()=>setFilters({resp:"",status:"",risk:""})} style={{marginTop:12,padding:"8px 16px",background:C.blue,color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontSize:13}}>Limpar filtros</button>}
+            {!hasFilter&&<button onClick={addEtapa} style={{marginTop:12,padding:"8px 16px",background:C.blue,color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontSize:13}}>+ Adicionar etapa</button>}
+          </div>}
+        </div>}
+
+        {tab==="mapa"&&sel&&<MindMapView macros={macros} selId={selId} projDeadline={projDeadline}/>}
+      </div>
+
+      {exportOpen&&<div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:200}} onClick={()=>setExportOpen(false)}>
+        <div style={{background:"#fff",borderRadius:12,width:520,padding:22,display:"flex",flexDirection:"column",gap:12,maxHeight:"75vh"}} onClick={e=>e.stopPropagation()}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span style={{fontWeight:700,color:C.blue,fontSize:14}}>Exportar — {sel?.nome}</span>
+            <button onClick={()=>setExportOpen(false)} style={{background:"none",border:"none",fontSize:18,cursor:"pointer",color:C.gray}}>×</button>
+          </div>
+          <textarea readOnly value={exportText()} style={{flex:1,minHeight:240,border:`1px solid ${C.border}`,borderRadius:8,padding:12,fontSize:12,fontFamily:"monospace",resize:"none",lineHeight:1.6}}/>
+          <button onClick={()=>{navigator.clipboard.writeText(exportText());notify("Copiado!");setExportOpen(false);}} style={{padding:10,background:C.blue,color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13}}>📋 Copiar para área de transferência</button>
+        </div>
+      </div>}
+
+      {toast&&<Toast {...toast}/>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
